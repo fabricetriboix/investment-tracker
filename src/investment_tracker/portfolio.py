@@ -13,10 +13,12 @@ from investment_tracker.currency import FxConverter
 from investment_tracker.dates import month_end, period_range, to_period, to_yyyymm
 from investment_tracker.interpolation import NUMERIC_COLUMNS
 from investment_tracker.metrics import (
+    ReturnError,
     cagr,
+    combine_returns,
     growth_of_index,
     max_drawdown,
-    monthly_price_returns,
+    monthly_returns_with_capital,
     skip_opening_row,
     volatility,
 )
@@ -50,6 +52,9 @@ class AssetAllocation:
     size_usd: float
     size_pct: float | None
     target_pct: float | None
+    return_12m: float | None = None
+    return_5y: float | None = None
+    return_10y: float | None = None
 
 
 @dataclass
@@ -70,6 +75,7 @@ class DashboardData:
     has_income: bool
     fx_warnings: list[str]
     load_errors: list[str]
+    return_errors: list[str] = field(default_factory=list)
 
 
 def _all_yearmonths(accounts: list[Account]) -> list[int]:
@@ -119,18 +125,21 @@ def align_native(account: Account, months: list[int]) -> pd.DataFrame:
 
     Balance is carried forward after the account's first month so a newer
     row in another CSV does not drop this account from net worth. Cash flows
-    are zero in months the account did not record.
+    are zero in months the account did not record, and ``recorded`` is False.
     """
-    columns = ["yearmonth", *NUMERIC_COLUMNS]
+    columns = ["yearmonth", *NUMERIC_COLUMNS, "recorded"]
     if not months:
         return pd.DataFrame(columns=columns)
     if account.filled.empty:
         zeros = pd.DataFrame({"yearmonth": months})
         for column in NUMERIC_COLUMNS:
             zeros[column] = 0.0
+        zeros["recorded"] = False
         return zeros[columns]
 
     work = account.filled.copy()
+    if "recorded" not in work.columns:
+        work["recorded"] = True
     work["yearmonth"] = work["yearmonth"].astype(int)
     work = work.drop_duplicates("yearmonth", keep="last").set_index("yearmonth").sort_index()
     native_months = [int(index) for index in work.index]
@@ -143,12 +152,55 @@ def align_native(account: Account, months: list[int]) -> pd.DataFrame:
     for column in ("contribution", "withdrawal", "distribution"):
         aligned[column] = aligned[column].fillna(0.0)
     aligned["balance"] = aligned["balance"].fillna(0.0)
+    aligned["recorded"] = aligned["recorded"].eq(True)
     aligned = aligned.loc[months]
     return aligned.reset_index()[columns]
 
 
 def convert_aligned(account: Account, months: list[int], fx: FxConverter, base: str) -> pd.DataFrame:
     return convert_frame(align_native(account, months), account.currency, fx, base)
+
+
+def _account_returns(account: Account, months: list[int], fx: FxConverter, base: str) -> pd.DataFrame:
+    """Monthly return and start-of-month capital in the reporting currency, indexed on months.
+
+    Months the CSV does not record return 0%. A recorded month's return
+    includes the currency movement since the previous recorded month, so the
+    movement during a gap is counted once, when the next row arrives.
+    Raises ReturnError for a month that cannot be measured.
+    """
+    result = pd.DataFrame(
+        {"return": float("nan"), "capital": float("nan")},
+        index=pd.Index(months, name="yearmonth"),
+    )
+    if account.filled.empty or not months:
+        return result
+    first = int(account.filled["yearmonth"].min())
+    native = align_native(account, months)
+    native = native[native["yearmonth"] >= first]
+    measured = monthly_returns_with_capital(native)
+    last_rate: float | None = None
+    for yearmonth, recorded in zip(native["yearmonth"], native["recorded"]):
+        yearmonth = int(yearmonth)
+        value = measured.at[yearmonth, "return"]
+        capital = measured.at[yearmonth, "capital"]
+        if not recorded:
+            if pd.notna(capital) and last_rate is not None:
+                result.loc[yearmonth] = (0.0, capital * last_rate)
+            continue
+        rate = fx.convert(1.0, account.currency, base, yearmonth)
+        if pd.notna(value) and rate is not None and last_rate is not None:
+            result.loc[yearmonth] = ((1.0 + value) * rate / last_rate - 1.0, capital * last_rate)
+        if rate is not None:
+            last_rate = rate
+    return result
+
+
+def _combine(parts: list[pd.DataFrame | None]) -> pd.DataFrame | None:
+    """Capital-weighted returns of a group; None when any part could not be measured."""
+    if any(part is None for part in parts):
+        return None
+    return combine_returns(parts)
 
 
 def net_worth_series(accounts: list[Account], fx: FxConverter, base: str) -> pd.Series:
@@ -309,17 +361,22 @@ def _bucket_yield_12m(members: list[Account], fx: FxConverter, base: str) -> flo
     return (sum(ratios) / len(ratios)) * 12.0
 
 
+def _returns_column(returns: pd.DataFrame | None) -> pd.Series:
+    return returns["return"] if returns is not None else pd.Series(dtype=float)
+
+
 def build_bucket_snapshot(
     name: str,
     members: list[Account],
     bucket: Bucket | None,
+    monthly: pd.DataFrame | None,
     fx: FxConverter,
     base: str,
     as_of: int | None,
     portfolio_usd: float,
 ) -> BucketSnapshot:
-    combined = _combined_base_frame(members, fx, base)
-    returns = monthly_price_returns(combined)
+    """Bucket KPIs; ``monthly`` is the bucket's monthly returns, or None if they could not be measured."""
+    returns = _returns_column(monthly)
     index = growth_of_index(returns)
     size = _size_usd(members, fx, base, as_of)
     size_pct = (size / portfolio_usd) if portfolio_usd else None
@@ -351,41 +408,56 @@ def build_bucket_snapshot(
     )
 
 
+def _folder_groups(
+    members: list[Account], config: AppConfig, bucket: Bucket | None
+) -> dict[str, list[Account]]:
+    """Members grouped by folder, including the bucket's folders that have no data.
+
+    Without a bucket (the Unassigned group) accounts without a folder appear
+    under their own name.
+    """
+    groups: dict[str, list[Account]] = {}
+    if bucket is not None:
+        for folder in config.folders_in_bucket(bucket.name):
+            groups.setdefault(folder.name, [])
+    for account in members:
+        folder = config.folder_for_account(account.name)
+        groups.setdefault(folder.name if folder else account.name, []).append(account)
+    return groups
+
+
 def _asset_allocations(
-    members: list[Account],
+    groups: dict[str, list[Account]],
+    group_returns: dict[str, pd.DataFrame | None],
     config: AppConfig,
     bucket: Bucket | None,
     fx: FxConverter,
     base: str,
     as_of: int | None,
 ) -> list[AssetAllocation]:
-    """Actual and target weights of each folder inside a bucket.
-
-    Without a bucket (the Unassigned group) members are grouped by folder,
-    and accounts without a folder appear under their own name.
-    """
+    """Actual and target weights, and returns, of each folder inside a bucket."""
+    members = [account for accounts in groups.values() for account in accounts]
     bucket_total = _size_usd(members, fx, base, as_of)
-    groups: dict[str, list[Account]] = {}
     targets: dict[str, float | None] = {}
     if bucket is not None:
         for folder in config.folders_in_bucket(bucket.name):
-            groups.setdefault(folder.name, [])
             targets[folder.name] = (
                 folder.target_allocation / 100.0 if folder.target_allocation is not None else None
             )
-    for account in members:
-        folder = config.folder_for_account(account.name)
-        groups.setdefault(folder.name if folder else account.name, []).append(account)
     rows: list[AssetAllocation] = []
     for name, accounts in groups.items():
         size = _size_usd(accounts, fx, base, as_of)
         pct = (size / bucket_total) if bucket_total else None
+        returns = _returns_column(group_returns.get(name))
         rows.append(
             AssetAllocation(
                 name=name,
                 size_usd=size,
                 size_pct=pct,
                 target_pct=targets.get(name),
+                return_12m=cagr(returns, 12),
+                return_5y=cagr(returns, 60),
+                return_10y=cagr(returns, 120),
             )
         )
     return rows
@@ -413,33 +485,41 @@ def build_dashboard(
     has_income = any(account.pays_income for account in accounts)
     income_12m = _income_12m_usd(accounts, fx, base) if has_income else 0.0
 
+    returns_by_account: dict[str, pd.DataFrame | None] = {}
+    return_errors: list[str] = []
+    for account in accounts:
+        try:
+            returns_by_account[account.name] = _account_returns(account, months, fx, base)
+        except ReturnError as exc:
+            returns_by_account[account.name] = None
+            return_errors.append(f"{account.name} ({account.currency}), {exc}")
+
     by_name = _accounts_by_name(accounts)
+    reported: list[tuple[str, list[Account], Bucket | None]] = [
+        (bucket.name, _bucket_accounts(config, bucket, by_name), bucket) for bucket in config.buckets
+    ]
+    unassigned = [account for account in accounts if account.name not in _assigned_names(config)]
+    if unassigned:
+        reported.append(("Unassigned", unassigned, None))
+
     snapshots: list[BucketSnapshot] = []
     series_by_bucket: dict[str, pd.Series] = {}
     allocations: list[BucketAllocation] = []
-    for bucket in config.buckets:
-        members = _bucket_accounts(config, bucket, by_name)
+    for name, members, bucket in reported:
+        groups = _folder_groups(members, config, bucket)
+        group_returns = {
+            folder: _combine([returns_by_account[account.name] for account in group])
+            for folder, group in groups.items()
+        }
+        bucket_returns = _combine(list(group_returns.values()))
         snapshots.append(
-            build_bucket_snapshot(bucket.name, members, bucket, fx, base, as_of, net_worth)
+            build_bucket_snapshot(name, members, bucket, bucket_returns, fx, base, as_of, net_worth)
         )
-        series_by_bucket[bucket.name] = _balance_series(members, fx, base)
+        series_by_bucket[name] = _balance_series(members, fx, base)
         allocations.append(
             BucketAllocation(
-                name=bucket.name,
-                assets=_asset_allocations(members, config, bucket, fx, base, as_of),
-            )
-        )
-
-    unassigned = [account for account in accounts if account.name not in _assigned_names(config)]
-    if unassigned:
-        snapshots.append(
-            build_bucket_snapshot("Unassigned", unassigned, None, fx, base, as_of, net_worth)
-        )
-        series_by_bucket["Unassigned"] = _balance_series(unassigned, fx, base)
-        allocations.append(
-            BucketAllocation(
-                name="Unassigned",
-                assets=_asset_allocations(unassigned, config, None, fx, base, as_of),
+                name=name,
+                assets=_asset_allocations(groups, group_returns, config, bucket, fx, base, as_of),
             )
         )
 
@@ -454,4 +534,5 @@ def build_dashboard(
         has_income=has_income,
         fx_warnings=list(fx.warnings),
         load_errors=list(load_errors or []),
+        return_errors=return_errors,
     )

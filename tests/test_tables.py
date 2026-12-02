@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QTableWidget, QTableWidgetItem
 
+from investment_tracker.config import default_first_run_config
+from investment_tracker.csv_loader import load_directory
+from investment_tracker.portfolio import build_dashboard
+from investment_tracker.ui.dashboard import DashboardTab
 from investment_tracker.ui.styles import APP_STYLESHEET
 from investment_tracker.ui.tables import (
     FittedTable,
@@ -97,3 +102,30 @@ def test_folder_table_keeps_target_and_bucket_columns_readable():
     assert table.columnWidth(0) >= header_section_width(header, "Folder")
     rows_h = sum(table.rowHeight(row) for row in range(table.rowCount()))
     assert table.height() >= header.height() + rows_h
+
+
+class _SameRateFx:
+    warnings: list[str] = []
+
+    def prefetch(self, *_args, **_kwargs):
+        pass
+
+    def convert(self, amount, _from_ccy, _to_ccy, _yearmonth):
+        return float(amount)
+
+
+def test_folder_tables_stack_when_two_do_not_fit():
+    app = _app()
+    accounts, _ = load_directory(Path(__file__).resolve().parents[1] / "examples")
+    config = default_first_run_config()
+    tab = DashboardTab()
+    tab.render(build_dashboard(accounts, config, _SameRateFx()), config)
+    tab.resize(1280, 900)
+    tab.show()
+    app.processEvents()
+    assert tab._allocation_columns == 1
+    assert not tab._scroll.horizontalScrollBar().isVisible()
+    tab.resize(1900, 900)
+    app.processEvents()
+    assert tab._allocation_columns == 2
+    tab.close()

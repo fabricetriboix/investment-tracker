@@ -1,4 +1,4 @@
-"""Fill missing monthly rows by linear interpolation between known months."""
+"""Fill months a CSV skips: no cash flows, balance carried from the previous row."""
 
 from __future__ import annotations
 
@@ -22,17 +22,19 @@ def apply_opening_row(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def fill_missing_months(frame: pd.DataFrame) -> pd.DataFrame:
-    """Return a copy with every month between the first and last row filled.
+    """Return a copy with every month between the first and last row present.
 
-    Known rows are kept as-is. Missing months are linearly interpolated
-    from the nearest surrounding known months (the request's "extrapolate
-    from the closest filled-in months" for gaps inside the series).
+    A month the CSV skips is a month where nothing happened: no contributions,
+    withdrawals or distributions, and the balance of the previous recorded
+    row, so its return is 0%. The next recorded row holds everything since the
+    previous one. The ``recorded`` column is False for the filled months.
     """
     if frame.empty:
         empty = frame.copy()
         for column in NUMERIC_COLUMNS:
             if column not in empty.columns:
                 empty[column] = []
+        empty["recorded"] = pd.Series(dtype=bool)
         return empty
 
     work = frame.copy()
@@ -42,16 +44,19 @@ def fill_missing_months(frame: pd.DataFrame) -> pd.DataFrame:
     work["_period"] = work["yearmonth"].map(to_period)
     work = work.sort_values("_period").drop_duplicates("_period", keep="last")
     work = work.set_index("_period")
+    recorded = set(work.index)
 
     full_index = period_range(work.index.min(), work.index.max())
     work = work.reindex(full_index)
+    work["recorded"] = [period in recorded for period in work.index]
 
     for column in NUMERIC_COLUMNS:
-        if column in work.columns:
-            work[column] = pd.to_numeric(work[column], errors="coerce")
-            work[column] = work[column].interpolate(method="linear")
+        work[column] = pd.to_numeric(work[column], errors="coerce")
+    for column in CASH_FLOW_COLUMNS:
+        work[column] = work[column].fillna(0.0)
+    work["balance"] = work["balance"].ffill()
 
     work["yearmonth"] = [to_yyyymm(period) for period in work.index]
     work = work.reset_index(drop=True)
     work = apply_opening_row(work)
-    return work[["yearmonth", *NUMERIC_COLUMNS]]
+    return work[["yearmonth", *NUMERIC_COLUMNS, "recorded"]]

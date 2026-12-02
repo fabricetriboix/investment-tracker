@@ -2,17 +2,26 @@
 
 Monthly price return
 --------------------
-The ending ``balance`` is treated as the account value *after* deposits,
-withdrawals and paid-out distributions for that month. Deposits inflate
-the ending balance; withdrawals and distributions have already left.
+Contributions and withdrawals are treated as happening at the start of the
+month, so the gain is measured against the capital invested for the month:
 
-    r_t = (balance_t - contribution_t + withdrawal_t) / balance_{t-1} - 1
+    capital_t = balance_{t-1} + contribution_t - withdrawal_t
+    r_t = (balance_t - contribution_t + withdrawal_t - balance_{t-1}) / capital_t
 
-Distributions are **not** added back, so the 10,000 growth series is a
-price-return (capital appreciation) path, not a total-return path.
+The ending ``balance`` is the account value after that month's cash flows and
+paid-out distributions. Distributions are **not** added back, so the 10,000
+growth series is a price-return (capital appreciation) path, not a
+total-return path. Income that is reinvested never appears in
+``distribution`` and instead moves ``balance``, which is reflected in r_t.
 
-If income is reinvested it never appears in ``distribution`` and instead
-moves ``balance``, which is then reflected in r_t.
+The opening row has no return. A month in which nothing is held and nothing
+moves has no return either. When an account is closed (it ends the month at
+zero) and capital_t is not positive, the month is measured against
+balance_{t-1} + contribution_t. Any other month whose capital is not positive
+raises ReturnError.
+
+Groups of accounts (folders, buckets) combine monthly returns weighted by
+capital_t; see combine_returns.
 """
 
 from __future__ import annotations
@@ -23,21 +32,101 @@ import numpy as np
 import pandas as pd
 
 INDEX_START = 10_000.0
+# Amounts are money; differences far below a cent are float noise, not capital.
+_ZERO = 1e-6
+
+
+class ReturnError(ValueError):
+    """A month whose start-of-month capital is zero or negative, so it has no return."""
+
+
+def _month_return(
+    yearmonth: int, previous: float, contribution: float, withdrawal: float, balance: float
+) -> tuple[float, float]:
+    """(return, capital) for one month; NaN when there is nothing to measure."""
+    nothing = float("nan"), float("nan")
+    if any(pd.isna(value) for value in (previous, contribution, withdrawal, balance)):
+        return nothing
+    if all(abs(value) < _ZERO for value in (previous, contribution, withdrawal, balance)):
+        return nothing
+    gain = balance - contribution + withdrawal - previous
+    capital = previous + contribution - withdrawal
+    if capital < _ZERO:
+        if abs(balance) < _ZERO and previous + contribution >= _ZERO:
+            capital = previous + contribution
+        else:
+            raise ReturnError(
+                f"{yearmonth}: previous balance {previous:,.2f} + contributions {contribution:,.2f}"
+                f" − withdrawals {withdrawal:,.2f} = {previous + contribution - withdrawal:,.2f},"
+                f" which is not above zero, and the month ends with a balance of {balance:,.2f}."
+                " The monthly return can't be calculated."
+            )
+    return gain / capital, capital
+
+
+def monthly_returns_with_capital(frame: pd.DataFrame) -> pd.DataFrame:
+    """Monthly return and start-of-month capital, indexed by yearmonth.
+
+    The first row is the opening balance, so its return and capital are NaN.
+    Raises ReturnError for a month that cannot be measured.
+    """
+    if frame.empty:
+        empty = pd.DataFrame({"return": pd.Series(dtype=float), "capital": pd.Series(dtype=float)})
+        empty.index.name = "yearmonth"
+        return empty
+
+    work = frame.sort_values("yearmonth").reset_index(drop=True)
+    returns: list[float] = [float("nan")]
+    capitals: list[float] = [float("nan")]
+    for previous, row in zip(work["balance"].iloc[:-1], work.iloc[1:].itertuples(index=False)):
+        value, capital = _month_return(
+            int(row.yearmonth),
+            float(previous),
+            float(row.contribution),
+            float(row.withdrawal),
+            float(row.balance),
+        )
+        returns.append(value)
+        capitals.append(capital)
+    result = pd.DataFrame(
+        {"return": returns, "capital": capitals},
+        index=pd.Index([int(value) for value in work["yearmonth"]], name="yearmonth"),
+    )
+    return result
 
 
 def monthly_price_returns(frame: pd.DataFrame) -> pd.Series:
     """Return monthly price returns indexed by yearmonth (first month is NaN)."""
     if frame.empty:
         return pd.Series(dtype=float)
-
-    work = frame.sort_values("yearmonth").reset_index(drop=True)
-    prev_balance = work["balance"].shift(1)
-    end_ex_cash = work["balance"] - work["contribution"] + work["withdrawal"]
-    returns = end_ex_cash / prev_balance - 1.0
-    returns = returns.where(prev_balance > 0)
-    returns.index = work["yearmonth"]
+    returns = monthly_returns_with_capital(frame)["return"]
     returns.name = "return"
     return returns
+
+
+def combine_returns(parts: list[pd.DataFrame]) -> pd.DataFrame:
+    """Capital-weighted average of monthly returns, with the capital summed.
+
+    Each part is indexed by yearmonth with ``return`` and ``capital`` columns.
+    Months where no part has a return are NaN.
+    """
+    index = sorted({int(value) for part in parts for value in part.index})
+    weighted = pd.Series(0.0, index=index, dtype=float)
+    capital = pd.Series(0.0, index=index, dtype=float)
+    for part in parts:
+        aligned = part.reindex(index)
+        valid = aligned["return"].notna() & (aligned["capital"] > 0)
+        weighted += (aligned["return"] * aligned["capital"]).where(valid, 0.0)
+        capital += aligned["capital"].where(valid, 0.0)
+    has_capital = capital > 0
+    result = pd.DataFrame(
+        {
+            "return": (weighted / capital.where(has_capital)).where(has_capital),
+            "capital": capital.where(has_capital),
+        }
+    )
+    result.index.name = "yearmonth"
+    return result
 
 
 def growth_of_index(returns: pd.Series, start: float = INDEX_START) -> pd.Series:
@@ -175,8 +264,11 @@ PERIODS: tuple[tuple[str, int | None], ...] = (
 )
 
 
-def account_stats(frame: pd.DataFrame, include_yield: bool = True) -> list[PeriodStats]:
-    returns = monthly_price_returns(frame)
+def account_stats(
+    frame: pd.DataFrame, include_yield: bool = True, include_returns: bool = True
+) -> list[PeriodStats]:
+    """Statistics per period. Raises ReturnError unless include_returns is False."""
+    returns = monthly_price_returns(frame) if include_returns else pd.Series(dtype=float)
     index = growth_of_index(returns)
     stats: list[PeriodStats] = []
     for label, months in PERIODS:

@@ -80,6 +80,8 @@ def _simulate(
             "balance": round(float(opening_balance), 2),
         }
     ]
+    # The row after skipped months holds the cash flows since the previous row.
+    contrib_total = withdrawal_total = dist_total = 0.0
     for ym in _months(start, end):
         contrib = float(contrib_fn(ym))
         withdrawal = float(withdraw_fn(ym))
@@ -87,17 +89,21 @@ def _simulate(
         after_market = invested * (1.0 + float(return_fn(ym)))
         dist = max(0.0, after_market * float(dist_rate_fn(ym)))
         balance = max(0.0, after_market - dist)
+        contrib_total += contrib
+        withdrawal_total += withdrawal
+        dist_total += dist
         if ym in skip:
             continue
         rows.append(
             {
                 "yearmonth": ym,
-                "contribution": round(contrib, 2),
-                "withdrawal": round(withdrawal, 2),
-                "distribution": round(dist, 2),
+                "contribution": round(contrib_total, 2),
+                "withdrawal": round(withdrawal_total, 2),
+                "distribution": round(dist_total, 2),
                 "balance": round(balance, 2),
             }
         )
+        contrib_total = withdrawal_total = dist_total = 0.0
     return pd.DataFrame(rows, columns=list(COLUMNS))
 
 

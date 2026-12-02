@@ -145,15 +145,17 @@ class DashboardTab(QWidget):
         super().__init__(parent)
         self._config = AppConfig()
         self._data: DashboardData | None = None
+        self._allocation_blocks: list[QWidget] = []
+        self._allocation_columns = 0
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         inner = QWidget()
-        scroll.setWidget(inner)
-        outer.addWidget(scroll)
+        self._scroll.setWidget(inner)
+        outer.addWidget(self._scroll)
 
         root = QVBoxLayout(inner)
         root.setContentsMargins(10, 10, 10, 10)
@@ -210,7 +212,7 @@ class DashboardTab(QWidget):
                 "Income paid out of distribution accounts",
             )
 
-        warnings = data.load_errors + data.fx_warnings
+        warnings = data.load_errors + data.return_errors + data.fx_warnings
         if warnings:
             self._banner.setText(" • ".join(warnings))
             self._banner.show()
@@ -269,6 +271,10 @@ class DashboardTab(QWidget):
         fit_height(table, extra=18)
         table.setMinimumWidth(total + table.frameWidth() * 2 + 4)
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._place_allocation_blocks()
+
     def _rebuild_allocation_tables(self, data: DashboardData, config: AppConfig) -> None:
         while self.allocation_grid.count():
             item = self.allocation_grid.takeAt(0)
@@ -278,14 +284,29 @@ class DashboardTab(QWidget):
 
         blocks = [block for block in data.allocations if block.assets]
         self.allocation_host.setVisible(bool(blocks))
+        self._allocation_blocks = [self._allocation_block(block, config.base_currency) for block in blocks]
+        self._allocation_columns = 0
+        self._place_allocation_blocks()
+
+    def _place_allocation_blocks(self) -> None:
+        """Two folder tables per row when they fit beside each other, otherwise one."""
+        blocks = self._allocation_blocks
         if not blocks:
             return
-
+        widest = max(block.sizeHint().width() for block in blocks)
+        margins = self.allocation_host.parentWidget().layout().contentsMargins()
+        available = self._scroll.viewport().width() - margins.left() - margins.right()
+        columns = 2 if 2 * widest + self.allocation_grid.horizontalSpacing() <= available else 1
+        if columns == self._allocation_columns:
+            return
+        self._allocation_columns = columns
+        for block in blocks:
+            self.allocation_grid.removeWidget(block)
         for index, block in enumerate(blocks):
             self.allocation_grid.addWidget(
-                self._allocation_block(block, config.base_currency),
-                index // 2,
-                index % 2,
+                block,
+                index // columns,
+                index % columns,
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
             )
 
@@ -299,8 +320,9 @@ class DashboardTab(QWidget):
         layout.addWidget(title)
 
         table = _metric_table()
-        table.setColumnCount(3)
-        table.setHorizontalHeaderLabels(["Folder", "Allocation", "Target"])
+        headers = ["Folder", "Allocation", "Target", "Return 12m", "Return 5y", "Return 10y"]
+        table.setColumnCount(len(headers))
+        table.setHorizontalHeaderLabels(headers)
         table.setRowCount(len(block.assets))
         for row, asset in enumerate(block.assets):
             name = QTableWidgetItem(asset.name)
@@ -312,6 +334,9 @@ class DashboardTab(QWidget):
             table.setItem(row, 0, name)
             table.setItem(row, 1, alloc)
             table.setItem(row, 2, target)
+            returns = (asset.return_12m, asset.return_5y, asset.return_10y)
+            for col, value in enumerate(returns, start=3):
+                table.setItem(row, col, colored_item(fmt_pct(value, signed=True)))
         shrink_wrap(table)
         layout.addWidget(table, alignment=Qt.AlignmentFlag.AlignLeft)
         return wrap

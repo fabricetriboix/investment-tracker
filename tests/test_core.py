@@ -19,13 +19,29 @@ from investment_tracker.interpolation import apply_opening_row, fill_missing_mon
 from investment_tracker.metrics import (
     INDEX_START,
     PERIODS,
+    ReturnError,
     cagr,
     growth_of_index,
     max_drawdown,
     mean_yield_ratio,
     monthly_price_returns,
+    monthly_returns_with_capital,
     volatility,
 )
+
+
+def _frame(balances: list[float], contributions=None, withdrawals=None) -> pd.DataFrame:
+    """Consecutive months from 202401 (at most twelve)."""
+    count = len(balances)
+    return pd.DataFrame(
+        {
+            "yearmonth": list(range(202401, 202401 + count)),
+            "contribution": contributions or [0.0] * count,
+            "withdrawal": withdrawals or [0.0] * count,
+            "distribution": [0.0] * count,
+            "balance": balances,
+        }
+    )
 
 
 def test_parse_filename_with_spaces():
@@ -53,13 +69,58 @@ def test_interpolate_gap():
     )
     filled = fill_missing_months(frame)
     assert list(filled["yearmonth"]) == [202401, 202402, 202403]
+    assert list(filled["recorded"]) == [True, False, True]
     first = filled.loc[filled["yearmonth"] == 202401].iloc[0]
     mid = filled.loc[filled["yearmonth"] == 202402].iloc[0]
     assert first["contribution"] == pytest.approx(0.0)
     assert first["distribution"] == pytest.approx(0.0)
-    assert mid["balance"] == pytest.approx(1100.0)
-    assert mid["contribution"] == pytest.approx(150.0)
-    assert mid["distribution"] == pytest.approx(15.0)
+    assert mid["balance"] == pytest.approx(1000.0)
+    assert mid["contribution"] == 0.0
+    assert mid["withdrawal"] == 0.0
+    assert mid["distribution"] == 0.0
+    returns = monthly_price_returns(filled)
+    assert returns.loc[202402] == 0.0
+    # (1200 - 300 - 1000) / (1000 + 300)
+    assert returns.loc[202403] == pytest.approx(-100 / 1300)
+
+
+def test_contribution_after_skipped_month_is_not_a_gain():
+    frame = pd.DataFrame(
+        {
+            "yearmonth": [202401, 202403],
+            "contribution": [0.0, 1000.0],
+            "withdrawal": [0.0, 0.0],
+            "distribution": [0.0, 0.0],
+            "balance": [10_000.0, 11_000.0],
+        }
+    )
+    returns = monthly_price_returns(fill_missing_months(frame))
+    assert returns.loc[202402] == 0.0
+    assert returns.loc[202403] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(("contribution", "withdrawal"), [(0.0, 0.0), (1000.0, 0.0), (0.0, 1000.0)])
+def test_cash_flows_do_not_change_return(contribution: float, withdrawal: float):
+    start = 10_000.0
+    end = (start + contribution - withdrawal) * 1.01
+    frame = _frame([start, end], contributions=[0.0, contribution], withdrawals=[0.0, withdrawal])
+    assert monthly_price_returns(frame).loc[202402] == pytest.approx(0.01)
+
+
+def test_closure_returns_growth_on_what_was_held():
+    frame = _frame([50_000.0, 0.0, 0.0], withdrawals=[0.0, 50_500.0, 0.0])
+    measured = monthly_returns_with_capital(frame)
+    assert measured.loc[202402, "return"] == pytest.approx(0.01)
+    assert measured.loc[202402, "capital"] == pytest.approx(50_000.0)
+    # Nothing held and nothing moved: skipped, not an error.
+    assert pd.isna(measured.loc[202403, "return"])
+    assert pd.isna(measured.loc[202403, "capital"])
+
+
+def test_withdrawal_beyond_capital_with_money_left_raises():
+    frame = _frame([1000.0, 100.0], withdrawals=[0.0, 1500.0])
+    with pytest.raises(ReturnError, match=r"202402.*1,500\.00"):
+        monthly_price_returns(frame)
 
 
 def test_apply_opening_row_zeros_cash_flows():
@@ -93,10 +154,9 @@ def test_price_return_strips_cash_flows():
         }
     )
     returns = monthly_price_returns(frame)
-    # (1130 - 100 + 20) / 1000 - 1 = 0.05
-    # distribution is not added back
+    # (1130 - 100 + 20 - 1000) / (1000 + 100 - 20); distribution is not added back
     assert pd.isna(returns.iloc[0])
-    assert returns.iloc[1] == pytest.approx(0.05)
+    assert returns.iloc[1] == pytest.approx(50 / 1080)
 
 
 def test_growth_cagr_vol_drawdown():

@@ -12,8 +12,9 @@ from investment_tracker.config import (
     default_first_run_config,
 )
 from investment_tracker.csv_loader import TYPE_ACCUMULATION, TYPE_DISTRIBUTION, Account, load_directory
+from investment_tracker.dates import to_period, to_yyyymm
 from investment_tracker.interpolation import fill_missing_months
-from investment_tracker.portfolio import build_dashboard
+from investment_tracker.portfolio import _account_returns, build_dashboard
 
 
 class _FakeFx:
@@ -30,6 +31,19 @@ class _FakeFx:
         return float(amount) * rates.get(from_ccy, 1.0)
 
 
+class _MonthlyFx(_FakeFx):
+    """GBP to USD moves every month; other currencies keep the fixed fake rates."""
+
+    def __init__(self, gbp_rates: dict[int, float]):
+        super().__init__()
+        self._gbp_rates = gbp_rates
+
+    def convert(self, amount, from_ccy, to_ccy, yearmonth):
+        if from_ccy == "GBP" and to_ccy == "USD":
+            return float(amount) * self._gbp_rates[yearmonth]
+        return super().convert(amount, from_ccy, to_ccy, yearmonth)
+
+
 def _account(name: str, currency: str, rows: list[dict], account_type: str = TYPE_DISTRIBUTION) -> Account:
     raw = pd.DataFrame(rows)
     if "distribution" not in raw.columns:
@@ -44,6 +58,44 @@ def _account(name: str, currency: str, rows: list[dict], account_type: str = TYP
     )
 
 
+def _rows(first: int, balances: list[float], contributions: dict[int, float] | None = None) -> list[dict]:
+    """Consecutive monthly rows from ``first``; contributions are keyed by yearmonth."""
+    contributions = contributions or {}
+    start = to_period(first)
+    rows = []
+    for step, balance in enumerate(balances):
+        yearmonth = to_yyyymm(start + step)
+        rows.append(
+            {
+                "yearmonth": yearmonth,
+                "contribution": contributions.get(yearmonth, 0.0),
+                "withdrawal": 0.0,
+                "distribution": 0.0,
+                "balance": balance,
+            }
+        )
+    return rows
+
+
+def _growing(
+    first: int, months: int, opening: float, monthly: float, contributions: dict[int, float] | None = None
+) -> list[dict]:
+    """Rows whose asset grows by ``monthly`` every month; contributions arrive at the start of a month."""
+    contributions = contributions or {}
+    start = to_period(first)
+    balances = [opening]
+    for step in range(1, months):
+        added = contributions.get(to_yyyymm(start + step), 0.0)
+        balances.append((balances[-1] + added) * (1.0 + monthly))
+    return _rows(first, balances, contributions)
+
+
+def _growth(annualised: float | None, months: int) -> float:
+    """Total growth over a window of ``months``, recovered from its annualised return."""
+    assert annualised is not None
+    return (1.0 + annualised) ** (months / 12.0)
+
+
 def test_dashboard_from_examples():
     examples = Path(__file__).resolve().parents[1] / "examples"
     accounts, errors = load_directory(examples)
@@ -55,6 +107,8 @@ def test_dashboard_from_examples():
     assert by_name["US Brokerage"].account_type == TYPE_DISTRIBUTION
     isa = by_name["UK Stocks ISA"]
     assert len(isa.filled) == len(isa.raw) + 2
+    after_gap = isa.raw.loc[isa.raw["yearmonth"] == 202208].iloc[0]
+    assert after_gap["contribution"] == pytest.approx(750.0)
     opening = by_name["Workplace 401k"].raw.iloc[0]
     assert opening["contribution"] == 0.0
     assert opening["withdrawal"] == 0.0
@@ -62,6 +116,7 @@ def test_dashboard_from_examples():
 
     config = default_first_run_config()
     data = build_dashboard(accounts, config, _FakeFx())
+    assert not data.return_errors
     assert data.net_worth_usd > 0
     assert data.has_income
     assert data.income_12m_usd > 0
@@ -90,6 +145,8 @@ def test_dashboard_from_examples():
     assert set(by_asset) == {"Global equity", "International"}
     assert by_asset["Global equity"].target_pct == pytest.approx(0.65)
     assert by_asset["International"].target_pct == pytest.approx(0.35)
+    assert by_asset["Global equity"].return_5y is not None
+    assert by_asset["International"].return_5y is not None
     actual = sum(asset.size_pct or 0.0 for asset in equities_alloc.assets)
     assert actual == pytest.approx(1.0, abs=0.02)
     cash_alloc = next(item for item in data.allocations if item.name == "Cash")
@@ -256,3 +313,111 @@ def test_unassigned_groups_by_folder_and_folders_in_bucket_aggregate():
     assert {asset.name for asset in unassigned.assets} == {"Loose", "D"}
     sizes = {bucket.name: bucket.size_usd for bucket in data.buckets}
     assert sizes == {"Growth": pytest.approx(2000.0), "Unassigned": pytest.approx(2000.0)}
+
+
+@pytest.mark.parametrize("two_folders", [False, True])
+def test_bucket_return_is_capital_weighted(two_folders: bool):
+    big = _account("Big", "USD", _growing(202401, 2, 30_000.0, 0.02))
+    small = _account("Small", "USD", _growing(202401, 2, 10_000.0, -0.02))
+    if two_folders:
+        folders = [Folder("Up", "Mixed", 75.0, ["Big"]), Folder("Down", "Mixed", 25.0, ["Small"])]
+    else:
+        folders = [Folder("All", "Mixed", 100.0, ["Big", "Small"])]
+    config = AppConfig(buckets=[Bucket(name="Mixed", target_allocation=100.0)], folders=folders)
+    data = build_dashboard([big, small], config, _FakeFx())
+    assert _growth(data.buckets[0].return_12m, 1) == pytest.approx(1.01)
+
+
+def test_folder_returns_appear_in_allocations():
+    big = _account("Big", "USD", _growing(202401, 2, 30_000.0, 0.02))
+    small = _account("Small", "USD", _growing(202401, 2, 10_000.0, -0.02))
+    config = AppConfig(
+        buckets=[Bucket(name="Mixed", target_allocation=100.0)],
+        folders=[Folder("Up", "Mixed", 75.0, ["Big"]), Folder("Down", "Mixed", 25.0, ["Small"])],
+    )
+    data = build_dashboard([big, small], config, _FakeFx())
+    by_folder = {asset.name: asset for asset in data.allocations[0].assets}
+    assert _growth(by_folder["Up"].return_12m, 1) == pytest.approx(1.02)
+    assert _growth(by_folder["Down"].return_12m, 1) == pytest.approx(0.98)
+    assert by_folder["Up"].return_5y is not None
+    assert by_folder["Up"].return_10y is not None
+
+
+def test_late_starting_account_is_not_counted_as_gain():
+    early = _account("Early", "USD", _growing(202401, 13, 10_000.0, 0.01))
+    late = _account("Late", "USD", _growing(202407, 7, 50_000.0, 0.01, contributions={202410: 5_000.0}))
+    config = AppConfig(
+        buckets=[Bucket(name="Growth", target_allocation=100.0)],
+        folders=[Folder("Core", "Growth", 100.0, ["Early", "Late"])],
+    )
+    data = build_dashboard([early, late], config, _FakeFx())
+    bucket = data.buckets[0]
+    assert bucket.return_12m == pytest.approx(1.01**12 - 1)
+    assert bucket.volatility_5y == pytest.approx(0.0, abs=1e-9)
+
+
+def test_account_that_ends_a_month_early_is_flat_in_the_last_month():
+    ahead = _account("Ahead", "USD", _rows(202401, [10_000.0, 10_000.0, 10_100.0]))
+    behind = _account("Behind", "USD", _rows(202401, [10_000.0, 10_000.0]))
+    config = AppConfig(
+        buckets=[Bucket(name="Growth", target_allocation=100.0)],
+        folders=[Folder("Core", "Growth", 100.0, ["Ahead", "Behind"])],
+    )
+    data = build_dashboard([ahead, behind], config, _FakeFx())
+    # 202402 is 0% for both; in 202403 Behind is carried flat, so the bucket gains half of 1%.
+    assert _growth(data.buckets[0].return_12m, 2) == pytest.approx(1.005)
+
+
+def test_currency_move_during_a_gap_lands_in_the_next_recorded_month():
+    rates = {202401: 1.20, 202402: 1.25, 202403: 1.30}
+    fx = _MonthlyFx(rates)
+    isa = _account("ISA", "GBP", [_rows(202401, [1000.0])[0], _rows(202403, [1100.0])[0]])
+    monthly = _account_returns(isa, [202401, 202402, 202403], fx, "USD")
+    assert pd.isna(monthly.loc[202401, "return"])
+    assert monthly.loc[202402, "return"] == 0.0
+    assert monthly.loc[202402, "capital"] == pytest.approx(1000.0 * 1.20)
+    usd_change = (1100.0 * 1.30) / (1000.0 * 1.20)
+    assert 1.0 + monthly.loc[202403, "return"] == pytest.approx(usd_change)
+
+    config = AppConfig(
+        buckets=[Bucket(name="UK", target_allocation=100.0)],
+        folders=[Folder("Stocks", "UK", 100.0, ["ISA"])],
+    )
+    data = build_dashboard([isa], config, fx)
+    assert _growth(data.buckets[0].return_12m, 2) == pytest.approx(usd_change)
+
+
+def test_invalid_account_blanks_only_its_folder_and_bucket():
+    broken = _account(
+        "Broken",
+        "USD",
+        [
+            {"yearmonth": 202401, "contribution": 0, "withdrawal": 0, "distribution": 0, "balance": 1000},
+            {"yearmonth": 202402, "contribution": 0, "withdrawal": 1500, "distribution": 0, "balance": 100},
+        ],
+    )
+    sibling = _account("Sibling", "USD", _growing(202401, 2, 1000.0, 0.01))
+    other = _account("Other", "USD", _growing(202401, 2, 1000.0, 0.01))
+    config = AppConfig(
+        buckets=[
+            Bucket(name="Hit", target_allocation=50.0),
+            Bucket(name="Safe", target_allocation=50.0),
+        ],
+        folders=[
+            Folder("Bad", "Hit", 50.0, ["Broken"]),
+            Folder("Good", "Hit", 50.0, ["Sibling"]),
+            Folder("Elsewhere", "Safe", 100.0, ["Other"]),
+        ],
+    )
+    data = build_dashboard([broken, sibling, other], config, _FakeFx())
+    assert len(data.return_errors) == 1
+    assert data.return_errors[0].startswith("Broken (USD), 202402")
+    buckets = {bucket.name: bucket for bucket in data.buckets}
+    hit = buckets["Hit"]
+    assert hit.return_12m is None and hit.return_5y is None and hit.return_10y is None
+    assert hit.volatility_5y is None and hit.max_drawdown_5y is None
+    assert hit.size_usd == pytest.approx(100.0 + 1010.0)
+    assert _growth(buckets["Safe"].return_12m, 1) == pytest.approx(1.01)
+    hit_folders = {asset.name: asset for asset in data.allocations[0].assets}
+    assert hit_folders["Bad"].return_12m is None
+    assert _growth(hit_folders["Good"].return_12m, 1) == pytest.approx(1.01)

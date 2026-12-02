@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
@@ -17,10 +18,16 @@ from PySide6.QtWidgets import (
 )
 
 from investment_tracker.csv_loader import Account
-from investment_tracker.metrics import INDEX_START, account_stats, growth_of_index, monthly_price_returns
+from investment_tracker.metrics import (
+    INDEX_START,
+    ReturnError,
+    account_stats,
+    growth_of_index,
+    monthly_price_returns,
+)
 from investment_tracker.ui.charts import LineChart
 from investment_tracker.ui.formatters import fmt_drawdown, fmt_money, fmt_pct
-from investment_tracker.ui.styles import MUTED, NAVY
+from investment_tracker.ui.styles import MUTED, NAVY, NEGATIVE
 from investment_tracker.ui.tables import shrink_wrap
 
 DIST_HEADERS = ["Year-month", "Contribution", "Withdrawal", "Distribution", "Balance"]
@@ -92,6 +99,12 @@ class AccountTab(QWidget):
         header.addWidget(self.folder_combo)
         header.addStretch()
         layout.addLayout(header)
+
+        self.error_label = QLabel("")
+        self.error_label.setWordWrap(True)
+        self.error_label.setStyleSheet(f"color: {NEGATIVE}; font-weight: 600;")
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
 
         if account.pays_income:
             note = QLabel(
@@ -189,10 +202,18 @@ class AccountTab(QWidget):
 
     def _fill_stats(self) -> None:
         filled = self.account.filled
-        returns = monthly_price_returns(filled)
-        index = growth_of_index(returns)
-        self.chart.plot_series(index, self.account.currency)
-        stats = account_stats(filled, include_yield=self.account.pays_income)
+        pays = self.account.pays_income
+        try:
+            returns = monthly_price_returns(filled)
+        except ReturnError as exc:
+            self.error_label.setText(str(exc))
+            self.error_label.show()
+            self.chart.plot_series(pd.Series(dtype=float), self.account.currency)
+            stats = account_stats(filled, include_yield=pays, include_returns=False)
+        else:
+            self.error_label.hide()
+            self.chart.plot_series(growth_of_index(returns), self.account.currency)
+            stats = account_stats(filled, include_yield=pays)
         for row, item in enumerate(stats):
             values = [
                 item.label,
@@ -200,7 +221,7 @@ class AccountTab(QWidget):
                 fmt_pct(item.volatility),
                 fmt_drawdown(item.max_drawdown),
             ]
-            if self.account.pays_income:
+            if pays:
                 values.extend(
                     [
                         fmt_pct(item.mean_yield_pct, digits=2),
